@@ -1,7 +1,7 @@
 """
 Generate personalized outreach cadences from a CSV of PG targets.
 
-Usage:
+Usage (sync, one prospect at a time):
     export ANTHROPIC_API_KEY=sk-ant-...
     python generate_cadence.py targets.csv \
         --sender "Your Name" \
@@ -9,6 +9,9 @@ Usage:
         --pitch "We help YC-backed startups cut cloud spend 40%" \
         --cta "15-min call next week" \
         --out ./out
+
+Usage (batch mode, 50% cheaper, ~1h turnaround):
+    python generate_cadence.py targets.csv --batch ... (same args)
 
 Input CSV columns (required): name, company, title, email
 
@@ -25,10 +28,13 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import anthropic
+from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
+from anthropic.types.messages.batch_create_params import Request
 
 MODEL = "claude-opus-4-7"
 
@@ -139,10 +145,9 @@ def build_user_prompt(target: Target, ctx: SenderContext) -> str:
     )
 
 
-def generate_cadence(
-    client: anthropic.Anthropic, target: Target, ctx: SenderContext
-) -> dict:
-    response = client.messages.create(
+def build_request_params(target: Target, ctx: SenderContext) -> dict:
+    """Shared params used by both sync and batch paths."""
+    return dict(
         model=MODEL,
         max_tokens=8000,
         thinking={"type": "adaptive"},
@@ -159,8 +164,68 @@ def generate_cadence(
         ],
         messages=[{"role": "user", "content": build_user_prompt(target, ctx)}],
     )
+
+
+def generate_cadence(
+    client: anthropic.Anthropic, target: Target, ctx: SenderContext
+) -> dict:
+    response = client.messages.create(**build_request_params(target, ctx))
     text = next(b.text for b in response.content if b.type == "text")
     return json.loads(text)
+
+
+def run_batch(
+    client: anthropic.Anthropic,
+    targets: list[Target],
+    ctx: SenderContext,
+    poll_seconds: int = 30,
+) -> dict[str, dict]:
+    """Submit all prospects as one batch, poll until done, return {email: cadence}."""
+    requests = [
+        Request(
+            custom_id=slugify(t.email),
+            params=MessageCreateParamsNonStreaming(**build_request_params(t, ctx)),
+        )
+        for t in targets
+    ]
+    batch = client.messages.batches.create(requests=requests)
+    print(f"Submitted batch {batch.id} with {len(requests)} requests", flush=True)
+
+    while True:
+        batch = client.messages.batches.retrieve(batch.id)
+        if batch.processing_status == "ended":
+            break
+        counts = batch.request_counts
+        print(
+            f"  status={batch.processing_status} "
+            f"processing={counts.processing} succeeded={counts.succeeded} "
+            f"errored={counts.errored}",
+            flush=True,
+        )
+        time.sleep(poll_seconds)
+
+    print(
+        f"Batch ended. succeeded={batch.request_counts.succeeded} "
+        f"errored={batch.request_counts.errored} "
+        f"expired={batch.request_counts.expired}",
+        flush=True,
+    )
+
+    slug_to_email = {slugify(t.email): t.email for t in targets}
+    results: dict[str, dict] = {}
+    for result in client.messages.batches.results(batch.id):
+        email = slug_to_email.get(result.custom_id)
+        if email is None:
+            continue
+        rtype = result.result.type
+        if rtype == "succeeded":
+            text = next(
+                b.text for b in result.result.message.content if b.type == "text"
+            )
+            results[email] = json.loads(text)
+        else:
+            print(f"  ! {email}: {rtype}", file=sys.stderr)
+    return results
 
 
 def slugify(email: str) -> str:
@@ -216,6 +281,17 @@ def main() -> int:
     parser.add_argument("--pitch", required=True, help="One-sentence pitch")
     parser.add_argument("--cta", required=True, help="Desired call-to-action")
     parser.add_argument("--out", type=Path, default=Path("out"), help="Output directory")
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Use Batches API (50%% cheaper, ~1h turnaround, all prospects at once)",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=int,
+        default=30,
+        help="Batch poll interval in seconds (default: 30)",
+    )
     args = parser.parse_args()
 
     if not os.environ.get("ANTHROPIC_API_KEY"):
@@ -237,16 +313,27 @@ def main() -> int:
         writer.writerow(
             ["email", "name", "company", "title", "step", "wait_days", "subject", "body", "word_count"]
         )
-        for i, target in enumerate(targets, 1):
-            print(f"[{i}/{len(targets)}] {target.name} <{target.email}>", flush=True)
-            try:
-                cadence = generate_cadence(client, target, ctx)
-            except anthropic.APIError as e:
-                print(f"  ! API error for {target.email}: {e}", file=sys.stderr)
-                continue
-            md_path = write_markdown(args.out, target, cadence)
-            append_csv_rows(writer, target, cadence)
-            print(f"  -> {md_path}")
+
+        if args.batch:
+            results = run_batch(client, targets, ctx, poll_seconds=args.poll_seconds)
+            for target in targets:
+                cadence = results.get(target.email)
+                if cadence is None:
+                    continue
+                md_path = write_markdown(args.out, target, cadence)
+                append_csv_rows(writer, target, cadence)
+                print(f"  -> {md_path}")
+        else:
+            for i, target in enumerate(targets, 1):
+                print(f"[{i}/{len(targets)}] {target.name} <{target.email}>", flush=True)
+                try:
+                    cadence = generate_cadence(client, target, ctx)
+                except anthropic.APIError as e:
+                    print(f"  ! API error for {target.email}: {e}", file=sys.stderr)
+                    continue
+                md_path = write_markdown(args.out, target, cadence)
+                append_csv_rows(writer, target, cadence)
+                print(f"  -> {md_path}")
 
     print(f"\nWrote {combined_path}")
     return 0

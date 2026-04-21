@@ -16,6 +16,8 @@ A CSV with columns: `name, company, title, email`. See `targets.sample.csv`.
 
 ## Run
 
+Sync mode (one request per prospect, results in seconds):
+
 ```bash
 python generate_cadence.py targets.sample.csv \
     --sender "Jane Doe" \
@@ -23,6 +25,15 @@ python generate_cadence.py targets.sample.csv \
     --pitch "We help YC-backed startups cut cloud spend by 40% in a week" \
     --cta "15-min intro call next week" \
     --out ./out
+```
+
+Batch mode (50% cheaper, all prospects submitted together, typically < 1h):
+
+```bash
+python generate_cadence.py targets.sample.csv --batch \
+    --sender "Jane Doe" --sender-role "Founder at Acme" \
+    --pitch "We help YC-backed startups cut cloud spend by 40%" \
+    --cta "15-min intro call next week" --out ./out
 ```
 
 ## Output
